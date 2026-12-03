@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid65652",
+  "B": "/home/dev/feedback/uid65652",
+  "sha": "4644c204ad9b31ab7b10e4d59b024fa407967db2",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "RustSec",
+    "repo": "rustsec",
+    "sha": "4644c204ad9b31ab7b10e4d59b024fa407967db2"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "rustsec",
+    "cloneUrl": "https://github.com/RobertaWilde/rustsec.git"
+  },
+  "at": "2026-12-03T00:55:41.933Z"
+}

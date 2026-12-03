@@ -64,10 +64,25 @@ impl TryFrom<RawVersions> for Versions {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 /// Raw deserialized data that didn't pass validation yet
 pub(crate) struct RawVersions {
+    #[serde(default)]
     pub patched: Vec<VersionReq>,
 
     #[serde(default)]
     pub unaffected: Vec<VersionReq>,
+}
+
+impl RawVersions {
+    /// Build a [`Versions`] without running range validation.
+    ///
+    /// Used when an advisory is known to contain malformed ranges, so that the
+    /// linter can still inspect the rest of the advisory while reporting the
+    /// malformed ranges as explicit errors.
+    pub(crate) fn into_versions_lossy(self) -> Versions {
+        Versions {
+            patched: self.patched,
+            unaffected: self.unaffected,
+        }
+    }
 }
 
 fn validate_ranges(versions: &RawVersions) -> Result<(), Error> {

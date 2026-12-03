@@ -89,21 +89,201 @@ fn invalid_example() {
          for key `url` in [advisory]: URL must start with https://"
     );
 
-    // function path that doesn't match crate name
-    let invalid_function_path = lint.errors()[5].to_string();
+    // `invalid-section`
+    let invalid_section = lint.errors()[5].to_string();
+    assert_eq!(invalid_section, "invalid key `invalid-section` in toplevel");
+
+    // function path that doesn't match the advisory package name
+    let invalid_function_path = lint.errors()[6].to_string();
     assert_eq!(
         invalid_function_path,
-        "invalid value `notyourbase::belongs::All` for key `functions` \
-         in [affected]: function path must start with crate name"
+        "malformed content in [affected]: version data refers to a package other than the \
+         advisory package: function path `notyourbase::belongs::All` starts with crate \
+         `notyourbase`, but the advisory is about package `base`"
     );
-
-    // `invalid-section`
-    let invalid_section = lint.errors()[6].to_string();
-    assert_eq!(invalid_section, "invalid key `invalid-section` in toplevel");
 }
 
 /// A valid advisory with a real (non-placeholder) ID
 const VALID_ADVISORY_MD: &str = include_str!("support/example_advisory_v3.md");
+
+/// Build an advisory body around the given `[versions]`/`[affected]` snippet
+fn advisory_with_versions(body: &str) -> String {
+    format!(
+        "```toml\n\
+         [advisory]\n\
+         id = \"RUSTSEC-2001-2101\"\n\
+         package = \"base\"\n\
+         date = \"2001-02-03\"\n\
+         {body}\n\
+         ```\n\n\
+         # All your base are belong to us\n\n\
+         You have no chance to survive. Make your time.\n"
+    )
+}
+
+/// A reversed version range (upper bound below the lower bound) is reported
+/// as an explicit lint error instead of a hard parse failure
+#[test]
+fn reversed_version_range_is_reported() {
+    let advisory = advisory_with_versions(
+        "[versions]\n\
+         patched = [\">= 2.0.0, < 1.0.0\"]\n",
+    );
+
+    let lint = Linter::lint_string(&advisory, Some(false)).unwrap();
+    let errors = lint
+        .errors()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].contains("version range is reversed or overlaps another range"),
+        "unexpected error: {errors:?}"
+    );
+    assert!(errors[0].contains("[versions]"));
+    assert!(errors[0].contains(">=2.0.0, <1.0.0"));
+}
+
+/// An advisory without a patched version is reported explicitly
+#[test]
+fn missing_patched_version_is_reported() {
+    let advisory = advisory_with_versions(
+        "[versions]\n\
+         unaffected = [\"< 0.2.0\"]\n",
+    );
+
+    let lint = Linter::lint_string(&advisory, Some(false)).unwrap();
+    let errors = lint
+        .errors()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].contains("no patched version specified"),
+        "unexpected error: {errors:?}"
+    );
+    assert!(errors[0].contains("[versions]"));
+}
+
+/// An empty `patched` list is the same inconsistency as an omitted one
+#[test]
+fn empty_patched_list_is_reported() {
+    let advisory = advisory_with_versions("[versions]\npatched = []\n");
+
+    let lint = Linter::lint_string(&advisory, Some(false)).unwrap();
+    assert_eq!(lint.errors().len(), 1);
+    assert!(
+        lint.errors()[0]
+            .to_string()
+            .contains("no patched version specified")
+    );
+}
+
+/// Version data naming another crate is reported as a package mismatch
+#[test]
+fn multi_package_confusion_is_reported() {
+    let advisory = advisory_with_versions(
+        "[versions]\n\
+         patched = [\">= 1.0.0\"]\n\
+         [affected]\n\
+         functions = { \"othercrate::f\" = [\"< 1.0.0\"] }\n",
+    );
+
+    let lint = Linter::lint_string(&advisory, Some(false)).unwrap();
+    let errors = lint
+        .errors()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].contains("version data refers to a package other than the advisory package"),
+        "unexpected error: {errors:?}"
+    );
+    assert!(errors[0].contains("othercrate"));
+    assert!(errors[0].contains("base"));
+}
+
+/// A hyphenated crate name matches an underscored function path without
+/// raising a package-mismatch error
+#[test]
+fn hyphenated_package_function_path_is_fine() {
+    let advisory = format!(
+        "```toml\n\
+         [advisory]\n\
+         id = \"RUSTSEC-2001-2101\"\n\
+         package = \"my-crate\"\n\
+         date = \"2001-02-03\"\n\
+         [versions]\n\
+         patched = [\">= 1.0.0\"]\n\
+         [affected]\n\
+         functions = {{ \"my_crate::f\" = [\"< 1.0.0\"] }}\n\
+         ```\n\n\
+         # All your base are belong to us\n\n\
+         You have no chance to survive. Make your time.\n"
+    );
+
+    let lint = Linter::lint_string(&advisory, Some(false)).unwrap();
+    assert_eq!(lint.errors(), &[]);
+}
+
+/// All three inconsistency classes are detected in a single advisory and each
+/// points at the offending section
+#[test]
+fn all_three_inconsistencies_are_reported_together() {
+    let advisory = advisory_with_versions(
+        "[versions]\n\
+         unaffected = [\">= 2.0.0, < 1.0.0\"]\n\
+         [affected]\n\
+         functions = { \"othercrate::f\" = [\"< 1.0.0\"] }\n",
+    );
+
+    let lint = Linter::lint_string(&advisory, Some(false)).unwrap();
+    let errors = lint
+        .errors()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+
+    let joined = errors.join("\n");
+    assert!(joined.contains("version range is reversed or overlaps another range"));
+    assert!(joined.contains("no patched version specified"));
+    assert!(joined.contains("version data refers to a package other than the advisory package"));
+    assert!(errors.iter().filter(|e| e.contains("[versions]")).count() >= 2);
+    assert!(errors.iter().any(|e| e.contains("[affected]")));
+}
+
+/// The public structured API exposes the same three inconsistency kinds
+#[test]
+fn public_inconsistency_api() {
+    use rustsec::advisory::{InconsistencyKind, version_check};
+
+    let front_matter = "[advisory]\n\
+         id = \"RUSTSEC-2001-2101\"\n\
+         package = \"base\"\n\
+         date = \"2001-02-03\"\n\
+         [versions]\n\
+         patched = []\n";
+
+    let issues = version_check::check_advisory_versions("base", front_matter);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].kind, InconsistencyKind::MissingPatchedVersion);
+    assert_eq!(issues[0].section, "versions");
+
+    // All documented kinds have a human-readable description
+    for kind in [
+        InconsistencyKind::ReversedRange,
+        InconsistencyKind::MissingPatchedVersion,
+        InconsistencyKind::PackageMismatch,
+    ] {
+        assert!(!kind.description().is_empty());
+    }
+}
 
 /// The advisory ID's placeholder status must match the draft flag
 #[test]

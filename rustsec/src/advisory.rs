@@ -10,6 +10,7 @@ mod license;
 pub mod linter;
 mod metadata;
 mod parts;
+pub mod version_check;
 pub(crate) mod versions;
 
 pub use self::{
@@ -23,6 +24,7 @@ pub use self::{
     linter::Linter,
     metadata::Metadata,
     parts::Parts,
+    version_check::{Inconsistency, InconsistencyKind},
     versions::Versions,
 };
 pub use cvss::Severity;

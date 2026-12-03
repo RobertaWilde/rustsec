@@ -8,10 +8,12 @@ use std::str::FromStr;
 use std::{fmt, path::Path};
 
 use platforms::Arch;
+use serde::Deserialize;
 
 use super::{Advisory, Category, parts};
 use crate::advisory::Informational;
 use crate::advisory::license::License;
+use crate::advisory::version_check;
 use crate::fs;
 
 /// Lint information about a particular advisory
@@ -51,9 +53,6 @@ impl Linter {
 
     /// Lint the given advisory data
     pub fn lint_string(s: &str, draft: Option<bool>) -> Result<Self, crate::Error> {
-        // Ensure the advisory parses according to the normal parser first
-        let advisory = s.parse::<Advisory>()?;
-
         // Get advisory "front matter" (TOML formatted)
         let advisory_parts = parts::Parts::parse(s)?;
         let front_matter = advisory_parts
@@ -61,10 +60,30 @@ impl Linter {
             .parse::<toml::Table>()
             .map_err(crate::Error::from_toml)?;
 
-        let mut linter = Self {
-            advisory,
-            errors: vec![],
+        // Parse the advisory with the regular, validating parser. If its
+        // version ranges are internally inconsistent the parse can fail; in
+        // that case fall back to a non-validating parse of the front matter so
+        // that all problems (including the version inconsistencies) are
+        // reported as explicit lint errors instead of a hard parse error.
+        let (advisory, errors) = match s.parse::<Advisory>() {
+            Ok(advisory) => (advisory, vec![]),
+            Err(error) => {
+                let mut errors = Vec::new();
+                // Only surface the original parse error when it is not about
+                // the version ranges, since those problems are reported in
+                // full detail by the consistency check below.
+                if !is_version_range_error(&error) {
+                    errors.push(Error {
+                        kind: ErrorKind::Malformed,
+                        section: Some("versions"),
+                        message: Some(error.to_string().into()),
+                    });
+                }
+                (parse_best_effort(advisory_parts.front_matter)?, errors)
+            }
         };
+
+        let mut linter = Self { advisory, errors };
 
         // Lint against user mentions to avoid spamming
         if advisory_parts.markdown.contains("@") {
@@ -111,6 +130,7 @@ impl Linter {
         }
 
         linter.lint_advisory(&front_matter, draft);
+        linter.check_version_consistency(advisory_parts.front_matter);
         Ok(linter)
     }
 
@@ -122,6 +142,19 @@ impl Linter {
     /// Get the errors that occurred during linting
     pub fn errors(&self) -> &[Error] {
         self.errors.as_slice()
+    }
+
+    /// Run the advisory-vs-version-range consistency check and record every
+    /// detected inconsistency as an explicit lint error.
+    fn check_version_consistency(&mut self, front_matter: &str) {
+        let package = self.advisory.metadata.package.as_str();
+        for inconsistency in version_check::check_advisory_versions(package, front_matter) {
+            self.errors.push(Error {
+                kind: ErrorKind::Malformed,
+                section: Some(inconsistency.section),
+                message: Some(inconsistency.message.into()),
+            });
+        }
     }
 
     /// Lint the provided TOML value as the toplevel table of an advisory
@@ -351,23 +384,10 @@ impl Linter {
         if let Some(table) = affected.as_table() {
             for (key, _) in table {
                 match key.as_str() {
-                    "functions" => {
-                        for function in self.advisory.affected.as_ref().unwrap().functions.keys() {
-                            // Rust identifiers do not allow '-' character but crate names do,
-                            // thus "crate-name" would be addressed as "crate_name" in function path
-                            let crate_name =
-                                self.advisory.metadata.package.as_str().replace('-', "_");
-                            if function.segments()[0].as_str() != crate_name {
-                                self.errors.push(Error {
-                                    kind: ErrorKind::value("functions", function.to_string()),
-                                    section: Some("affected"),
-                                    message: Some(
-                                        "function path must start with crate name".into(),
-                                    ),
-                                });
-                            }
-                        }
-                    }
+                    // Function paths are checked against the advisory package
+                    // by `check_version_consistency`, which reports the
+                    // offending package names explicitly.
+                    "functions" => (),
                     "arch" => {
                         for arch in &self.advisory.affected.as_ref().unwrap().arch {
                             if arch.is_empty() || !Arch::from_str(arch).is_ok() {
@@ -484,4 +504,68 @@ impl fmt::Display for ErrorKind {
             }
         }
     }
+}
+
+/// Parse an advisory without running the version-range validation that the
+/// regular [`Advisory`] parser performs, allowing malformed advisories to be
+/// linted and their inconsistencies to be reported explicitly.
+fn parse_best_effort(front_matter: &str) -> Result<Advisory, crate::Error> {
+    // V4 advisories omit the leading `[advisory]` TOML table
+    let front_matter = if front_matter.starts_with("[advisory]") {
+        front_matter.to_owned()
+    } else {
+        String::from("[advisory]\n") + front_matter
+    };
+
+    // Deserialize each section independently: a malformed `[versions]` table
+    // must not prevent the other sections from being linted.
+    let table = front_matter
+        .parse::<toml::Table>()
+        .map_err(crate::Error::from_toml)?;
+
+    let metadata = match table.get("advisory") {
+        Some(value) => crate::advisory::Metadata::deserialize(value.clone())
+            .map_err(crate::Error::from_toml)?,
+        None => fail!(crate::error::ErrorKind::Parse, "missing [advisory] section"),
+    };
+
+    let affected = match table.get("affected") {
+        Some(value) => crate::advisory::Affected::deserialize(value.clone())
+            .map(Some)
+            .map_err(crate::Error::from_toml)?,
+        None => None,
+    };
+
+    let versions = match table.get("versions") {
+        Some(value) => match crate::advisory::versions::RawVersions::deserialize(value.clone()) {
+            Ok(raw) => raw.into_versions_lossy(),
+            Err(_) => crate::advisory::Versions::default(),
+        },
+        None => crate::advisory::Versions::default(),
+    };
+
+    Ok(Advisory {
+        metadata,
+        affected,
+        versions,
+    })
+}
+
+/// Does this parse error describe an invalid `[versions]` range?
+///
+/// Such errors are re-derived by the version consistency check, so the linter
+/// suppresses the original error to avoid reporting the same problem twice.
+fn is_version_range_error(error: &crate::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(source) = current {
+        let message = source.to_string();
+        if message.contains("version specification")
+            || message.contains("Overlapping version ranges")
+            || message.contains("Invalid range")
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
